@@ -1,0 +1,210 @@
+scenarios:
+- name: '[API v1] Sends the request with account_id and returns the parsed response'
+  code: |-
+    mock('sendHttpRequest', (url, options) => {
+      assertThat(url).isEqualTo(
+        'https://api.leadfeeder.com/v1/ip/enrich?ip=46.232.186.202&account_id=123456'
+      );
+      assertThat(options.method).isEqualTo('GET');
+      assertThat(options.timeout).isEqualTo(5000);
+      assertThat(options.headers['X-Api-Key']).isEqualTo('test-key');
+      return respond(200, companyBody);
+    });
+
+    runCode(mockData).then((result) => {
+      assertApi('sendHttpRequest').wasCalled();
+      assertThat(result).isEqualTo(JSON.parse(companyBody));
+    });
+- name: '[Legacy API] Uses the legacy endpoint when the API field is not set'
+  code: |-
+    const legacyBody = JSON.stringify({
+      id: '1',
+      company: { name: 'Leadfeeder', domain: 'leadfeeder.com' }
+    });
+    mock('sendHttpRequest', (url, options) => {
+      assertThat(url).isEqualTo('https://api.lf-discover.com/companies?ip=46.232.186.202');
+      assertThat(options.headers['X-Api-Key']).isEqualTo('test-key');
+      return respond(200, legacyBody);
+    });
+
+    runCode({
+      apiKey: 'test-key',
+      accountId: '123456',
+      ip: '46.232.186.202',
+      onlyCompanies: true,
+      jsonParseKey: true,
+      jsonParseKeyName: 'company.domain'
+    }).then((result) => {
+      assertThat(result).isEqualTo('leadfeeder.com');
+    });
+- name: '[IP] Falls back to ip_override, then to the remote address'
+  code: |-
+    const requestedUrls = [];
+    mock('sendHttpRequest', (url) => {
+      requestedUrls.push(url);
+      return respond(200, companyBody);
+    });
+    mock('getEventData', (key) => (key === 'ip_override' ? '1.1.1.1' : undefined));
+    mock('getRemoteAddress', '2.2.2.2');
+    mockData.ip = undefined;
+
+    runCode(mockData).then(() => {
+      mock('getEventData', undefined);
+      return runCode(mockData).then(() => {
+        assertThat(requestedUrls[0]).contains('ip=1.1.1.1&');
+        assertThat(requestedUrls[1]).contains('ip=2.2.2.2&');
+      });
+    });
+- name: '[Company filter] Returns undefined for a shared network, the response for a company'
+  code: |-
+    const sharedNetworkBody = JSON.stringify({
+      data: {
+        type: 'enriched_ip',
+        attributes: { ip_address: '46.232.186.202', company_type: 'shared_network' },
+        relationships: { network: { id: '46.232.186.202', attributes: { name: 'Example ISP' } } }
+      }
+    });
+    let responseBody = sharedNetworkBody;
+    mock('sendHttpRequest', () => respond(200, responseBody));
+    mockData.onlyCompanies = true;
+
+    runCode(mockData).then((sharedNetworkResult) => {
+      assertThat(sharedNetworkResult).isUndefined();
+      responseBody = companyBody;
+      return runCode(mockData).then((companyResult) => {
+        assertThat(companyResult).isEqualTo(JSON.parse(companyBody));
+      });
+    });
+- name: '[Key extraction] Returns the value at the path, undefined when the path does not exist'
+  code: |-
+    mock('sendHttpRequest', () => respond(200, companyBody));
+    mockData.jsonParseKey = true;
+    mockData.jsonParseKeyName = 'data.relationships.company.attributes.name';
+
+    runCode(mockData).then((nameResult) => {
+      assertThat(nameResult).isEqualTo('microsys-sacker IT AG');
+      mockData.jsonParseKeyName = 'data.relationships.company.attributes.name.missing.path';
+      return runCode(mockData).then((missingResult) => {
+        assertThat(missingResult).isUndefined();
+      });
+    });
+- name: '[Key extraction] Returns only the listed keys, as a nested or flat object'
+  code: |-
+    mock('sendHttpRequest', () => respond(200, companyBody));
+    mockData.jsonParseKey = true;
+    mockData.jsonParseKeyName =
+      'data.attributes.company_type, data.relationships.company.attributes.name, data.missing';
+
+    runCode(mockData).then((nestedResult) => {
+      assertThat(nestedResult).isEqualTo({
+        data: {
+          attributes: { company_type: 'company' },
+          relationships: { company: { attributes: { name: 'microsys-sacker IT AG' } } }
+        }
+      });
+      mockData.objectOutput = 'flat';
+      return runCode(mockData).then((flatResult) => {
+        assertThat(flatResult).isEqualTo({
+          data_attributes_company_type: 'company',
+          data_relationships_company_attributes_name: 'microsys-sacker IT AG'
+        });
+      });
+    });
+- name: '[Failure] Returns undefined and caches nothing for errors, non-JSON bodies and rejections'
+  code: |-
+    let cacheWrites = 0;
+    mockObject('templateDataStorage', {
+      getItemCopy: () => undefined,
+      setItemCopy: () => {
+        cacheWrites++;
+      },
+      removeItem: () => {}
+    });
+    mockData.storeResponse = true;
+    mockData.expirationTime = '24';
+
+    const responses = [
+      () => respond(404, '{"message":"The company information tied to this IP address was not found."}'),
+      () => respond(429, '{"errors":[{"code":"rate_limit_exceeded","title":"Too many requests"}]}'),
+      () => respond(502, '<html><body>Bad Gateway</body></html>'),
+      () => respond(200, '<html><body>Maintenance</body></html>'),
+      () => Promise.create((resolve, reject) => reject({ reason: 'timed_out' }))
+    ];
+    let requestIndex = 0;
+    mock('sendHttpRequest', () => responses[requestIndex++]());
+
+    const runNext = () => {
+      if (requestIndex === responses.length) return;
+      return runCode(mockData).then((result) => {
+        assertThat(result).isUndefined();
+        return runNext();
+      });
+    };
+    runNext().then(() => {
+      assertThat(requestIndex).isEqualTo(responses.length);
+      assertThat(cacheWrites).isEqualTo(0);
+    });
+- name: '[Cache] Serves a stored response without a new request until it expires'
+  code: |-
+    const storage = {};
+    mockObject('templateDataStorage', {
+      getItemCopy: (key) => storage[key],
+      setItemCopy: (key, value) => {
+        storage[key] = value;
+      },
+      removeItem: (key) => {
+        storage[key] = undefined;
+      }
+    });
+    let now = 1000000;
+    mock('getTimestampMillis', () => now);
+    let requestCount = 0;
+    mock('sendHttpRequest', () => {
+      requestCount++;
+      return respond(200, companyBody);
+    });
+    mockData.storeResponse = true;
+    mockData.expirationTime = '1';
+    mockData.jsonParseKey = true;
+    mockData.jsonParseKeyName = 'data.relationships.company.id';
+
+    runCode(mockData).then((firstResult) => {
+      assertThat(firstResult).isEqualTo('3976807');
+      assertThat(requestCount).isEqualTo(1);
+
+      now = now + 30 * 60 * 1000;
+      assertThat(runCode(mockData)).isEqualTo('3976807');
+      assertThat(requestCount).isEqualTo(1);
+
+      now = now + 60 * 60 * 1000;
+      const expiredRun = runCode(mockData);
+      assertThat(requestCount).isEqualTo(2);
+      return expiredRun.then((expiredResult) => {
+        assertThat(expiredResult).isEqualTo('3976807');
+      });
+    });
+setup: |-
+  const JSON = require('JSON');
+  const Promise = require('Promise');
+
+  const mockData = {
+    apiType: 'v1',
+    apiKey: 'test-key',
+    accountId: '123456',
+    ip: '46.232.186.202'
+  };
+
+  const companyBody = JSON.stringify({
+    data: {
+      type: 'enriched_ip',
+      id: '4623218620',
+      attributes: { ip_address: '46.232.186.202', company_type: 'company' },
+      relationships: {
+        company: { id: '3976807', type: 'company', attributes: { name: 'microsys-sacker IT AG' } }
+      }
+    },
+    meta: { num_results: 1 }
+  });
+
+  const respond = (statusCode, body) =>
+    Promise.create((resolve) => resolve({ statusCode: statusCode, headers: {}, body: body }));
