@@ -1,6 +1,8 @@
 homepage: 'https://stape.io/'
 documentation: 'https://github.com/stape-io/leadfeeder-variable'
 versions:
+  - sha: 2e7b7e569409c4b44997eefc5282dff5e4a1a504
+    changeNotes: Add Leadfeeder API v1 support.
   - sha: 095358e5bae59ef12356a4a38b58e108e58e3bb4
     changeNotes: Fix return in object extractor function.
   - sha: 8ab00550439ca39be7aa5242958e7ae85c6e122f
